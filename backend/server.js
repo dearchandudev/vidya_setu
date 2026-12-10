@@ -222,8 +222,34 @@ app.get('/api/resources', async (req, res) => {
 });
 
 // ==========================================
-// MODULE 7: AI STUDY ASSISTANT (FREE GEMINI API)
+// MODULE 7: AI STUDY ASSISTANT (AUTO-DISCOVERY + FALLBACK)
 // ==========================================
+let cachedLiveModels = null;
+
+async function getAvailableGeminiModels(apiKey) {
+  if (cachedLiveModels && cachedLiveModels.length > 0) {
+    return cachedLiveModels;
+  }
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
+    );
+    const data = await res.json();
+    if (res.ok && Array.isArray(data.models)) {
+      const valid = data.models
+        .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+        .map((m) => m.name.replace('models/', ''));
+
+      const flashModels = valid.filter((name) => name.includes('flash'));
+      cachedLiveModels = flashModels.length > 0 ? flashModels : valid;
+      return cachedLiveModels;
+    }
+  } catch (e) {
+    console.warn('Could not fetch live model list:', e.message);
+  }
+  return [];
+}
+
 app.post('/api/ai/explain', async (req, res) => {
   try {
     const { topic, language, education_level } = req.body;
@@ -248,25 +274,53 @@ Structure your answer cleanly with:
 2. Key Revision Points (3-4 bullet points)
 3. 2 Quick Practice Questions for self-testing`;
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        }),
-      }
-    );
+    const liveModels = await getAvailableGeminiModels(apiKey);
+    const modelsToTry = [
+      ...new Set([
+        process.env.GEMINI_MODEL,
+        'gemini-3.8-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-2.5-flash',
+        ...liveModels,
+      ].filter(Boolean)),
+    ];
 
-    const data = await response.json();
-    if (!response.ok) {
-      console.error('Gemini API Error:', JSON.stringify(data, null, 2));
-      return res.status(500).json({ error: data.error?.message || 'Gemini API request failed.' });
+    let lastErrorMessage = 'Gemini API request failed.';
+
+    for (const model of modelsToTry) {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          }),
+        }
+      );
+
+      const data = await response.json();
+
+      if (response.ok) {
+        const answer =
+          data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.';
+        return res.json({ answer });
+      }
+
+      lastErrorMessage = data.error?.message || lastErrorMessage;
+      console.warn(`Model ${model} skipped (${response.status}): ${lastErrorMessage}`);
+
+      if ([400, 404, 429, 503].includes(response.status)) {
+        if (response.status === 400 || response.status === 404) {
+          cachedLiveModels = null;
+        }
+        continue;
+      }
+
+      break;
     }
 
-    const answer = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.';
-    res.json({ answer });
+    return res.status(500).json({ error: lastErrorMessage });
   } catch (err) {
     console.error('Server AI Error:', err);
     res.status(500).json({ error: err.message });
